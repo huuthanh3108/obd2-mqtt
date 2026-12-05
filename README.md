@@ -239,6 +239,24 @@ Nhóm OBD chính:
 - Timing Advance
 - Fuel trim và các PID khác tuỳ profile trong [data/states.json](data/states.json)
 
+### Chỉ số sức khoẻ theo chuyến
+
+Firmware tự tính các đại lượng mà bucket 5 phút của Home Assistant không thấy được:
+
+| State | Ý nghĩa | Cách tính |
+|---|---|---|
+| `crankVoltageMin` | Điện áp thấp nhất trong 4 s sau khi máy nổ | `AT RV` mỗi 250 ms, chỉ trong cửa sổ khởi động |
+| `tripDistanceKm` | Quãng đường chuyến hiện tại / chuyến vừa xong | tích phân tốc độ theo thời gian |
+| `tripFuelL` | Xăng đã dùng của chuyến | MAF / (14.7 × 745 g/L) |
+| `tripL100` | Tiêu hao L/100km của chuyến | cần ≥ 0.2 km |
+| `tripMaxCoolant` | Nhiệt độ nước làm mát cao nhất của chuyến | |
+| `tripDurationMin` | Thời lượng chuyến | |
+| `tripColdStart` | Chuyến bắt đầu khi nước < 45 °C | dùng cho km hiệu dụng/bảo dưỡng |
+
+Chuyến = động cơ chạy liên tục (RPM ≥ 250), tối thiểu 20 s, kết thúc khi RPM về 0. Các state giữ giá trị của chuyến vừa xong sau khi xe tắt, nên vẫn đọc được khi OBD đã offline (retained trên broker).
+
+Nhịp poll: `NORMAL_PID_PACING_MS` 350 → 180 ms và `bodyDoorByte`/đèn chuyển sang 10 s. Nhu cầu đọc của profile hiện tại ~287 lượt/phút, dưới năng lực ~333 lượt/phút ở nhịp 180 ms; trước đây 341 lượt/phút so với 171 lượt/phút khiến mọi interval bị trễ gấp đôi.
+
 ### Availability: khi nào entity hiện Unavailable
 
 | Nhóm entity | Available khi |

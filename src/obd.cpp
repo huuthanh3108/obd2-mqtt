@@ -28,7 +28,12 @@ static constexpr uint8_t RPM_FAILURES_BEFORE_COOLDOWN = 3;
 static constexpr unsigned long ENGINE_PID_COOLDOWN_MS = 60000UL;
 static constexpr unsigned long COOLDOWN_VOLTAGE_INTERVAL_MS = 10000UL;
 static constexpr unsigned long COOLDOWN_PID_PROBE_INTERVAL_MS = 15000UL;
-static constexpr unsigned long NORMAL_PID_PACING_MS = 350UL;
+static constexpr unsigned long NORMAL_PID_PACING_MS = 180UL;
+// Window after a connection or an engine start during which the voltage is
+// sampled at 4 Hz: the deepest dip of a crank lasts about a second.
+static constexpr unsigned long CRANK_WINDOW_MS = 8000UL;
+static constexpr unsigned long CRANK_SAMPLE_MS = 250UL;
+static constexpr float CRANK_VALID_MAX_V = 12.0F;
 
 // Body door state is broadcast on CAN and is not readable by any diagnostic
 // request on this vehicle - see tools/toyota-explorer/README.md. Listening
@@ -506,6 +511,116 @@ T *OBDClass::setReadFuncByName(const char *funcName, T *state) {
                         return static_cast<float>(strtof(elm327.payload, nullptr));
                     }
                     return 0.0F;
+                });
+    }
+
+    // --- health aggregates -------------------------------------------------
+    if (strcmp(funcName, "crankVoltageMin") == 0 && strcmp(state->valueType(), OBD_STATE_TYPE_FLOAT) == 0) {
+        state
+                ->withReadFuncName("crankVoltageMin")
+                ->withReadFunc([this]() {
+                    if (!haveCrankVoltage) {
+                        elm327.nb_rx_state = ELM_NO_DATA;
+                        return 0.0F;
+                    }
+                    elm327.nb_rx_state = ELM_SUCCESS;
+                    return lastCrankVoltageMin;
+                });
+    }
+
+    if (strcmp(funcName, "tripFuelL") == 0 && strcmp(state->valueType(), OBD_STATE_TYPE_FLOAT) == 0) {
+        state
+                ->withReadFuncName("tripFuelL")
+                ->withReadFunc([this]() {
+                    float fuel = 0.0F, km = 0.0F, maxCoolant = 0.0F;
+                    bool cold = false;
+                    unsigned long duration = 0;
+                    if (!tripSnapshot(fuel, km, maxCoolant, cold, duration)) {
+                        elm327.nb_rx_state = ELM_NO_DATA;
+                        return 0.0F;
+                    }
+                    elm327.nb_rx_state = ELM_SUCCESS;
+                    return fuel;
+                });
+    }
+
+    if (strcmp(funcName, "tripDistanceKm") == 0 && strcmp(state->valueType(), OBD_STATE_TYPE_FLOAT) == 0) {
+        state
+                ->withReadFuncName("tripDistanceKm")
+                ->withReadFunc([this]() {
+                    float fuel = 0.0F, km = 0.0F, maxCoolant = 0.0F;
+                    bool cold = false;
+                    unsigned long duration = 0;
+                    if (!tripSnapshot(fuel, km, maxCoolant, cold, duration)) {
+                        elm327.nb_rx_state = ELM_NO_DATA;
+                        return 0.0F;
+                    }
+                    elm327.nb_rx_state = ELM_SUCCESS;
+                    return km;
+                });
+    }
+
+    if (strcmp(funcName, "tripL100") == 0 && strcmp(state->valueType(), OBD_STATE_TYPE_FLOAT) == 0) {
+        state
+                ->withReadFuncName("tripL100")
+                ->withReadFunc([this]() {
+                    float fuel = 0.0F, km = 0.0F, maxCoolant = 0.0F;
+                    bool cold = false;
+                    unsigned long duration = 0;
+                    if (!tripSnapshot(fuel, km, maxCoolant, cold, duration) || km < 0.2F) {
+                        elm327.nb_rx_state = ELM_NO_DATA;
+                        return 0.0F;
+                    }
+                    elm327.nb_rx_state = ELM_SUCCESS;
+                    return fuel / km * 100.0F;
+                });
+    }
+
+    if (strcmp(funcName, "tripMaxCoolant") == 0 && strcmp(state->valueType(), OBD_STATE_TYPE_FLOAT) == 0) {
+        state
+                ->withReadFuncName("tripMaxCoolant")
+                ->withReadFunc([this]() {
+                    float fuel = 0.0F, km = 0.0F, maxCoolant = 0.0F;
+                    bool cold = false;
+                    unsigned long duration = 0;
+                    if (!tripSnapshot(fuel, km, maxCoolant, cold, duration)) {
+                        elm327.nb_rx_state = ELM_NO_DATA;
+                        return 0.0F;
+                    }
+                    elm327.nb_rx_state = ELM_SUCCESS;
+                    return maxCoolant;
+                });
+    }
+
+    if (strcmp(funcName, "tripDurationMin") == 0 && strcmp(state->valueType(), OBD_STATE_TYPE_INT) == 0) {
+        state
+                ->withReadFuncName("tripDurationMin")
+                ->withReadFunc([this]() {
+                    float fuel = 0.0F, km = 0.0F, maxCoolant = 0.0F;
+                    bool cold = false;
+                    unsigned long duration = 0;
+                    if (!tripSnapshot(fuel, km, maxCoolant, cold, duration)) {
+                        elm327.nb_rx_state = ELM_NO_DATA;
+                        return 0;
+                    }
+                    elm327.nb_rx_state = ELM_SUCCESS;
+                    return static_cast<int>(duration);
+                });
+    }
+
+    if (strcmp(funcName, "tripColdStart") == 0 && strcmp(state->valueType(), OBD_STATE_TYPE_BOOL) == 0) {
+        state
+                ->withReadFuncName("tripColdStart")
+                ->withReadFunc([this]() {
+                    float fuel = 0.0F, km = 0.0F, maxCoolant = 0.0F;
+                    bool cold = false;
+                    unsigned long duration = 0;
+                    if (!tripSnapshot(fuel, km, maxCoolant, cold, duration)) {
+                        elm327.nb_rx_state = ELM_NO_DATA;
+                        return false;
+                    }
+                    elm327.nb_rx_state = ELM_SUCCESS;
+                    return cold;
                 });
     }
 
@@ -996,6 +1111,15 @@ connect:
     }
 #endif
 
+    // The deepest cranking dip happens in the second after the ignition comes
+    // on, before any PID read can report that the engine runs. Open the voltage
+    // sampling window here too; a window that never sees a dip below 12 V is
+    // discarded, so reconnects with the engine already running are harmless.
+    crankActive = true;
+    crankStartMs = millis();
+    lastCrankSampleMs = 0;
+    crankVoltageMin = 99.0F;
+
     if (connectedCallback) {
         connectedCallback();
     }
@@ -1263,6 +1387,10 @@ void OBDClass::loopInternal() {
 #else
     if (!stopConnect && serialBt && !serialBt.isClosed()) {
 #endif
+        // Cheap: reads cached state values only. Runs even during the engine
+        // cooldown so a trip is closed when the engine stops.
+        updateHealthAggregates();
+
         if (enginePidCooldownUntil > millis()) {
             if (lastCooldownVoltageRead == 0 || millis() - lastCooldownVoltageRead >= COOLDOWN_VOLTAGE_INTERVAL_MS) {
                 const bool voltageRead = elm327.sendCommand_Blocking(READ_VOLTAGE) == ELM_SUCCESS;
@@ -1366,8 +1494,149 @@ void OBDClass::loopInternal() {
             }
         }
     } else {
+        // Link down: close any open trip so a reconnect does not count the
+        // offline hours as driving time.
+        finalizeTripAggregate();
+        engineRunning = false;
         delay(500);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Health aggregates: start-up voltage dip and per-trip fuel/distance/thermal.
+// ---------------------------------------------------------------------------
+void OBDClass::updateHealthAggregates() {
+    const unsigned long now = millis();
+    const int rpm = getStateValue("rpm", 0);
+    const bool running = rpm >= 250;
+
+    if (running && !engineRunning) {
+        beginTripAggregate(now);
+    } else if (!running && engineRunning) {
+        finalizeTripAggregate();
+    }
+    engineRunning = running;
+
+    if (tripActive) {
+        float dt = (now - lastAggregateMs) / 1000.0F;
+        lastAggregateMs = now;
+        // Cap dt: after a long gap (BLE stall, pause) one interval must not
+        // integrate minutes of fuel.
+        if (dt > 0.0F && dt <= 10.0F) {
+            const float maf = getStateValue("mafRate", 0.0F);
+            const float speed = static_cast<float>(getStateValue("speed", 0));
+            const float coolant = static_cast<float>(getStateValue("engineCoolantTemp", 0));
+            if (maf > 0.0F && maf < 200.0F) {
+                tripFuelL += maf * dt / (14.7F * 745.0F);
+            }
+            if (speed > 0.0F && speed < 260.0F) {
+                tripKm += speed * dt / 3600.0F;
+            }
+            if (coolant > tripMaxCoolant && coolant < 130.0F) {
+                tripMaxCoolant = coolant;
+            }
+        }
+    }
+
+    sampleCrankVoltage(now);
+}
+
+void OBDClass::beginTripAggregate(unsigned long now) {
+    if (tripActive) {
+        // A previous trip that never saw rpm fall (link dropped while driving)
+        // is closed before the counters are cleared.
+        finalizeTripAggregate();
+    }
+    tripActive = true;
+    tripStartMs = now;
+    lastAggregateMs = now;
+    tripFuelL = 0.0F;
+    tripKm = 0.0F;
+    tripMaxCoolant = 0.0F;
+    // Cold start = coolant below 45 °C. Above that the engine is a warm restart,
+    // which does not add the same wear to the oil.
+    tripCold = getStateValue("engineCoolantTemp", 100) < 45;
+
+    if (!crankActive) {
+        crankActive = true;
+        crankStartMs = now;
+        lastCrankSampleMs = 0;
+        crankVoltageMin = 99.0F;
+    }
+}
+
+void OBDClass::finalizeTripAggregate() {
+    if (!tripActive) {
+        return;
+    }
+    // Stop-start blips carry no information; require at least 20 s of running.
+    if (millis() - tripStartMs >= 20000UL) {
+        haveCompletedTrip = true;
+        lastTripFuelL = tripFuelL;
+        lastTripKm = tripKm;
+        lastTripMaxCoolant = tripMaxCoolant;
+        lastTripCold = tripCold;
+        lastTripDurationMin = (millis() - tripStartMs) / 60000UL;
+    }
+    tripActive = false;
+    crankActive = false;
+    // Only a real dip is a cranking result; a window that only ever saw
+    // charging voltage (engine already running) is discarded.
+    if (crankVoltageMin < CRANK_VALID_MAX_V) {
+        lastCrankVoltageMin = crankVoltageMin;
+        haveCrankVoltage = true;
+    }
+}
+
+void OBDClass::sampleCrankVoltage(unsigned long now) {
+    if (!crankActive) {
+        return;
+    }
+    if (now - crankStartMs > CRANK_WINDOW_MS) {
+        crankActive = false;
+        if (crankVoltageMin < CRANK_VALID_MAX_V) {
+            lastCrankVoltageMin = crankVoltageMin;
+            haveCrankVoltage = true;
+        }
+        return;
+    }
+    if (lastCrankSampleMs != 0 && now - lastCrankSampleMs < CRANK_SAMPLE_MS) {
+        return;
+    }
+    lastCrankSampleMs = now;
+
+    if (elm327.sendCommand_Blocking(READ_VOLTAGE) != ELM_SUCCESS) {
+        return;
+    }
+    const float voltage = strtof(elm327.payload, nullptr);
+    if (voltage < 6.0F || voltage > 16.0F) {
+        return;
+    }
+    if (voltage < crankVoltageMin) {
+        crankVoltageMin = voltage;
+    }
+    setStateValue("batteryVoltage", voltage);
+}
+
+bool OBDClass::tripSnapshot(float &fuelL, float &km, float &maxCoolant, bool &cold,
+                            unsigned long &durationMin) const {
+    if (tripActive) {
+        fuelL = tripFuelL;
+        km = tripKm;
+        maxCoolant = tripMaxCoolant;
+        cold = tripCold;
+        durationMin = (millis() - tripStartMs) / 60000UL;
+        return true;
+    }
+    if (haveCompletedTrip) {
+        fuelL = lastTripFuelL;
+        km = lastTripKm;
+        maxCoolant = lastTripMaxCoolant;
+        cold = lastTripCold;
+        durationMin = lastTripDurationMin;
+        return true;
+    }
+    return false;
 }
 
 void OBDClass::probeNextCooldownPid() {
