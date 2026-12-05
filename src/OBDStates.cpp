@@ -63,8 +63,13 @@ void OBDStates::getStates(const std::function<bool(OBDState *)> &pred, std::vect
 }
 
 bool OBDStates::compareStates(const OBDState *a, const OBDState *b) {
-    return a->isProcessing() && !b->isProcessing()
-           || (a->getLastUpdate() + a->getUpdateInterval()) < (b->getLastUpdate() + b->getUpdateInterval());
+    // Order by due time only. The old "processing first" disjunct made the
+    // comparator non-transitive (a>b, b>c but c>a), which is undefined
+    // behaviour for std::sort and can drop or duplicate entries.
+    if (a->getUpdateInterval() == -1 || b->getUpdateInterval() == -1) {
+        return a->getUpdateInterval() != -1;  // -1 (read once) sorts last
+    }
+    return (a->getLastUpdate() + a->getUpdateInterval()) < (b->getLastUpdate() + b->getUpdateInterval());
 }
 
 template<typename T>
@@ -169,6 +174,9 @@ void OBDStates::listStates() const {
 double OBDStates::avgLastUpdate(const std::function<bool(OBDState *)> &pred) {
     std::vector<OBDState *> readStates{};
     getStates(pred, readStates);
+    if (readStates.empty()) {
+        return 0.0;
+    }
 
     std::vector<uint32_t> data;
     for (auto &state: readStates) {
@@ -188,6 +196,13 @@ OBDState *OBDStates::nextState() {
                     0);
         }, readStates);
         sort(readStates.begin(), readStates.end(), compareStates);
+
+        if (readStates.empty()) {
+            // No readable state (all disabled or read-once states already
+            // read): returning here avoids *readStates.at(0) throwing
+            // std::out_of_range, which would abort the read task.
+            return nullptr;
+        }
 
         OBDState &state = *readStates.at(0);
         if (state.getUpdateInterval() == -1 || state.getLastUpdate() + state.getUpdateInterval() < millis()) {
