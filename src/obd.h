@@ -177,6 +177,41 @@ class OBDClass : public OBDStates {
 
     CachedFrame *frameSlot(uint16_t canId);
 
+    // --- health aggregates -------------------------------------------------
+    // Trip and start-up figures that a 5-minute statistics bucket cannot
+    // resolve: the deepest voltage dip while cranking, and per-trip fuel/distance
+    // /thermal facts. Updated from cached state values, so they add no OBD
+    // traffic except the short voltage burst right after an engine start.
+    void updateHealthAggregates();
+    void beginTripAggregate(unsigned long now);
+    void finalizeTripAggregate();
+    void sampleCrankVoltage(unsigned long now);
+    bool tripSnapshot(float &fuelL, float &km, float &maxCoolant, bool &cold,
+                      unsigned long &durationMin) const;
+
+    bool engineRunning = false;
+    bool tripActive = false;
+    unsigned long tripStartMs = 0;
+    unsigned long lastAggregateMs = 0;
+    float tripFuelL = 0.0F;
+    float tripKm = 0.0F;
+    float tripMaxCoolant = 0.0F;
+    bool tripCold = false;
+
+    bool haveCompletedTrip = false;
+    float lastTripFuelL = 0.0F;
+    float lastTripKm = 0.0F;
+    float lastTripMaxCoolant = 0.0F;
+    bool lastTripCold = false;
+    unsigned long lastTripDurationMin = 0;
+
+    bool crankActive = false;
+    bool haveCrankVoltage = false;
+    unsigned long crankStartMs = 0;
+    unsigned long lastCrankSampleMs = 0;
+    float crankVoltageMin = 0.0F;
+    float lastCrankVoltageMin = 0.0F;
+
 public:
     OBDClass();
 
