@@ -20,6 +20,8 @@
 #include <MQTTWebSocketStreamClient.h>
 
 #include <utility>
+#include <vector>
+#include <string>
 
 MQTTSubscription::MQTTSubscription(const std::string &field, const std::string &topic) {
     this->field = field;
@@ -45,11 +47,13 @@ void MQTTSubscription::fireCallback(const char *msg) const {
 }
 
 void MQTT::callback(const char *topic, const byte *payload, const unsigned int length) {
-    char msg[length + 1];
-    for (int i = 0; i < length; i++) {
-        msg[i] = static_cast<char>(payload[i]);
+    // Variable-length arrays are not standard C++ and a long publish can
+    // overflow the task stack; use the heap for the copy.
+    std::vector<char> message(length + 1, '\0');
+    for (unsigned int i = 0; i < length; i++) {
+        message[i] = static_cast<char>(payload[i]);
     }
-    msg[length] = '\0';
+    const char *msg = message.data();
 
     for (auto &sub: subscriptions) {
         if (sub->getTopic() == topic) {
@@ -194,10 +198,9 @@ bool MQTT::publish(const std::string &topic, const std::string &payload, bool re
 
                 std::string tmp = payload.substr(pos, length);
 
-                unsigned char buffer[tmp.length()];
-                std::copy(tmp.begin(), tmp.end(), buffer);
+                std::vector<unsigned char> buffer(tmp.begin(), tmp.end());
 
-                size_t written = mqtt.write(buffer, length);
+                size_t written = mqtt.write(buffer.data(), buffer.size());
                 if (written != length) {
                     return false;
                 }
@@ -229,7 +232,12 @@ bool MQTT::sendTopicConfig(const std::string &field,
 
     config["~"] = maintopic;
     config["uniq_id"] = configTopic;
-    config["obj_id"] = configTopic;
+    // obj_id decides the entity_id Home Assistant generates. Keeping it tied to
+    // the MAC made entity ids like sensor.41_42_86_9a_24_23_battery_voltage_2;
+    // a stable, human name lets dashboards and automations survive a device
+    // rename or identifier change. Existing entities keep their current id -
+    // only newly discovered ones get this slug.
+    config["obj_id"] = stripChars(std::string("altis_") + field);
     config["name"] = name;
 
     if (!icon.empty()) {
