@@ -730,24 +730,32 @@ bool sendStates(std::vector<OBDState *> &states, bool allSendsSuccessed) {
                 continue;
             }
 
-            const size_t len = OBD.getPayloadLength() < 64 ? 64 : OBD.getPayloadLength() + 1;
-            char tmp_char[len];
+            // formatValue() returns a malloc'ed string of unknown length; a
+            // fixed buffer + strncpy could cut it without a terminator. Own the
+            // text in a std::string instead of a stack VLA.
+            std::string valueText;
 
             if (state->valueType() == OBD_STATE_TYPE_INT) {
                 auto *is = reinterpret_cast<OBDStateInt *>(state);
                 char *str = is->formatValue();
-                strncpy(tmp_char, str, len);
-                free(str);
+                if (str != nullptr) {
+                    valueText.assign(str);
+                    free(str);
+                }
             } else if (state->valueType() == OBD_STATE_TYPE_FLOAT) {
                 auto *is = reinterpret_cast<OBDStateFloat *>(state);
                 char *str = is->formatValue();
-                strncpy(tmp_char, str, len);
-                free(str);
+                if (str != nullptr) {
+                    valueText.assign(str);
+                    free(str);
+                }
             } else if (state->valueType() == OBD_STATE_TYPE_BOOL) {
                 auto *is = reinterpret_cast<OBDStateBool *>(state);
                 char *str = is->formatValue();
-                strncpy(tmp_char, str, len);
-                free(str);
+                if (str != nullptr) {
+                    valueText.assign(str);
+                    free(str);
+                }
             }
 
             if (strcmp(state->getName(), "speed") == 0 ||
@@ -755,10 +763,10 @@ bool sendStates(std::vector<OBDState *> &states, bool allSendsSuccessed) {
                 strcmp(state->getName(), "engineLoad") == 0 ||
                 strcmp(state->getName(), "throttle") == 0 ||
                 strcmp(state->getName(), "batteryVoltage") == 0) {
-                DBG_PRINTF("MQTT state update: %s=%s\n", state->getName(), tmp_char);
+                DBG_PRINTF("MQTT state update: %s=%s\n", state->getName(), valueText.c_str());
             }
 
-            allSendsSuccessed |= mqtt.sendTopicUpdate(state->getName(), std::string(tmp_char));
+            allSendsSuccessed |= mqtt.sendTopicUpdate(state->getName(), valueText);
         }
     } else {
         allSendsSuccessed = true;
@@ -891,11 +899,15 @@ bool sendDTCDiagnosticData() {
 
     consoleSendHeader("DTC diagnostic");
 
+    // Publish the discovery config even before the first DTC read, otherwise
+    // the DTC entity never appears in Home Assistant on a car that has not
+    // thrown a code since the last flash.
+    allSendsSuccessed |= mqtt.sendTopicConfig(HAT_T_DTC, "DTC", "engine",
+                                              "", "", "", EC_DIAGNOSTIC, TT_SENSOR, "", false,
+                                              "{{ value_json.dtc | join(\",\") }}");
+
     DTCs *dtcs = OBD.getDTCs();
     if (dtcs != nullptr) {
-        allSendsSuccessed |= mqtt.sendTopicConfig(HAT_T_DTC, "DTC", "engine",
-                                                  "", "", "", EC_DIAGNOSTIC, TT_SENSOR, "", false,
-                                                  "{{ value_json.dtc | join(\",\") }}");
         if (dtcs->getCount() != 0) {
             allSendsSuccessed |= mqtt.sendTopicConfig(HAT_T_CLEAR_DTC, "Clear DTC", "",
                                                       "", "", "", EC_DIAGNOSTIC, TT_BUTTON, "", false);
