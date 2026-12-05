@@ -244,11 +244,19 @@ bool TPMSManager::sendState(MQTT &mqtt) const {
         success |= mqtt.sendTopicUpdate(fieldName, payload);
 
         makeFieldName(reading, "battery", fieldName, sizeof(fieldName));
-        snprintf(payload, sizeof(payload), "%d", reading.batteryPercent);
+        if (reading.hasBattery) {
+            snprintf(payload, sizeof(payload), "%d", reading.batteryPercent);
+        } else {
+            payload[0] = '\0';  // clear retained value: unknown, not 100 %
+        }
         success |= mqtt.sendTopicUpdate(fieldName, payload);
 
         makeFieldName(reading, "battery_voltage", fieldName, sizeof(fieldName));
-        formatFloat(reading.batteryVoltage, payload, sizeof(payload));
+        if (reading.hasBattery) {
+            formatFloat(reading.batteryVoltage, payload, sizeof(payload));
+        } else {
+            payload[0] = '\0';  // clear retained value: unknown, not 0.00 V
+        }
         success |= mqtt.sendTopicUpdate(fieldName, payload);
 
         makeFieldName(reading, "rssi", fieldName, sizeof(fieldName));
@@ -521,8 +529,9 @@ bool TPMSManager::parseFrame(uint8_t cid0, uint8_t cid1, const uint8_t *frame12,
         return false;
     }
 
+    reading.hasBattery = frame12[0] != 0;
     reading.batteryVoltage = frame12[0] / 10.0F;
-    reading.batteryPercent = frame12[0] == 0 ? 100 : batteryPercentFromVoltage(reading.batteryVoltage);
+    reading.batteryPercent = reading.hasBattery ? batteryPercentFromVoltage(reading.batteryVoltage) : 0;
     reading.temperatureC = toInt8(frame12[1]);
     reading.absolutePressureKpa = (static_cast<int>(frame12[2]) << 8) | frame12[3];
     reading.gaugePressureKpa = std::max(reading.absolutePressureKpa - ATMOSPHERIC_PRESSURE_KPA, 0);

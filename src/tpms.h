@@ -13,6 +13,9 @@ struct TPMSReading {
     char mac[18] = "";
     float batteryVoltage = 0.0F;
     int batteryPercent = 0;
+    // DJTPMS frames carry the sensor battery in one byte, but some sensors send
+    // 0 there. 0 means "not reported", not "0.0 V / 100 %".
+    bool hasBattery = false;
     int temperatureC = 0;
     int absolutePressureKpa = 0;
     int gaugePressureKpa = 0;
